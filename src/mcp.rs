@@ -5427,7 +5427,12 @@ print('ok')
                         cutouts,
                     };
 
-                    let mesh = geometry::generate_model(&modified, &config)
+                    // Half the configured substrate thickness, so this side
+                    // glues to its opposite half — see BoardHalf's docs. The
+                    // `modified` PcbData (opposite layer's traces already
+                    // stripped) is still passed through unchanged below, for
+                    // the guide text this side's export still produces.
+                    let mesh = geometry::generate_model_half(&modified, &config, geometry::BoardHalf::Top)
                         .context("Failed to generate 3D geometry")
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
@@ -5464,7 +5469,9 @@ print('ok')
                         cutouts,
                     };
 
-                    let mesh = geometry::generate_model(&modified, &config)
+                    // Half the configured substrate thickness — see the
+                    // matching comment in the "top" branch above.
+                    let mesh = geometry::generate_model_half(&modified, &config, geometry::BoardHalf::Bottom)
                         .context("Failed to generate 3D geometry")
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 

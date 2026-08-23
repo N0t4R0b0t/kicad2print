@@ -583,12 +583,31 @@ fn collect_continuity(pcb: &PcbData, board_svg_b64: &Option<String>) -> Option<C
 
 // ── Main write function ──────────────────────────────────────────────────────
 
-pub fn write(pcb: &PcbData, pcb_input: &Path, config: &Config, stem: &str, path: &Path) -> Result<()> {
-    let steps: Vec<AssemblyStep> = if config.assembly_steps.is_empty() {
+/// `split_halves`: true when the STLs this guide describes are the two
+/// half-thickness `<stem>_top`/`<stem>_bottom` pieces meant to be printed
+/// separately and glued, rather than one full-thickness combined piece. Only
+/// affects the generated *default* steps (an explicit `config.assembly_steps`
+/// override is respected as-is, on the assumption the user already knows
+/// their own board needs gluing and would have said so).
+pub fn write(pcb: &PcbData, pcb_input: &Path, config: &Config, stem: &str, path: &Path, split_halves: bool) -> Result<()> {
+    let mut steps: Vec<AssemblyStep> = if config.assembly_steps.is_empty() {
         default_steps(pcb, config)
     } else {
         config.assembly_steps.to_vec()
     };
+    if split_halves && config.assembly_steps.is_empty() {
+        steps.insert(
+            0,
+            AssemblyStep {
+                name: "Glue the substrate halves".to_string(),
+                components: vec![],
+                wire_layer: None,
+                instruction: format!(
+                    "Print {stem}_top.stl and {stem}_bottom.stl separately — each prints                      right-side-up with its own copper features facing the nozzle's last                      layers rather than the bed's first ones, for the sharpest groove and via                      detail either face can get. Once printed, glue their flat, featureless                      backs together with a plastic-compatible adhesive to reconstruct the full                      substrate thickness before continuing."
+                ),
+            },
+        );
+    }
     if steps.is_empty() { return Ok(()); }
 
     // Pre-render assembly step SVGs and build JS arrays

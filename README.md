@@ -93,13 +93,25 @@ kicad2print my_board.kicad_pcb --view
 
 ### Output files
 
+By default a board is split into two half-thickness, glueable pieces rather
+than printed as one full-thickness slab — each prints right-side-up with its
+own copper features facing up, so neither layer ends up formed by a print's
+worst layers (the first few, still fighting first-layer squish) the way one
+of the two would on a monolithic board. Glue the flat, featureless backs
+together after printing to reconstruct the configured substrate thickness.
+
 Each run produces the following in `--output-dir` (default `./output/`):
 
 | File | Description |
 |---|---|
-| `boardname.stl` | Binary STL for slicers (when format = `stl` or `both`) |
-| `boardname.3mf` | 3MF with metadata (when format = `3mf` or `both`) |
-| `boardname_guide.html` | Unified build guide — tabbed view with **assembly steps**, **continuity test**, and an interactive **3D preview**, tailored to the selected mode |
+| `boardname_top.stl` | F.Cu half, half the configured substrate thickness (when format = `stl` or `both`) |
+| `boardname_bottom.stl` | B.Cu half, half the configured substrate thickness (when format = `stl` or `both`) |
+| `boardname_top.3mf` / `boardname_bottom.3mf` | 3MF with metadata (when format = `3mf` or `both`) |
+| `boardname_preview.html` | Interactive 3D preview of the assembled (glued) board |
+| `boardname_guide.html` | Unified build guide — tabbed view with **assembly steps** (including gluing the two halves), **continuity test**, and an interactive **3D preview**, tailored to the selected mode |
+
+Pass `--side top` or `--side bottom` to generate only that one piece — just
+the STL/3MF, at half thickness, with no preview, guide, or stencil.
 
 Open the guide in any browser — no server needed.
 

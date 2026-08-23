@@ -16,9 +16,11 @@ use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Write `mesh` to one or both output formats as configured, plus an HTML preview.
-/// Returns the list of files that were created.
-pub fn export(mesh: &Mesh3D, pcb: &PcbData, pcb_input: &Path, stem: &str, config: &Config) -> Result<Vec<PathBuf>> {
+/// Writes `mesh` to STL and/or 3MF per `config.output_format`, with no
+/// preview or guide alongside it. The building block both `export()` and an
+/// explicit single-side CLI request use — the latter deliberately wants only
+/// the model file and nothing else.
+pub fn export_mesh_only(mesh: &Mesh3D, stem: &str, config: &Config) -> Result<Vec<PathBuf>> {
     let out_dir = Path::new(&config.output_dir);
     fs::create_dir_all(out_dir)?;
 
@@ -39,14 +41,25 @@ pub fn export(mesh: &Mesh3D, pcb: &PcbData, pcb_input: &Path, stem: &str, config
         written.push(path);
     }
 
+    Ok(written)
+}
+
+/// Write `mesh` to one or both output formats as configured, plus an HTML preview.
+/// Returns the list of files that were created.
+pub fn export(mesh: &Mesh3D, pcb: &PcbData, pcb_input: &Path, stem: &str, config: &Config) -> Result<Vec<PathBuf>> {
+    let out_dir = Path::new(&config.output_dir);
+    let mut written = export_mesh_only(mesh, stem, config)?;
+
     // Always generate HTML preview
     let html_path = out_dir.join(format!("{}_preview.html", stem));
     html::write(mesh, stem, &html_path)?;
     written.push(html_path);
 
-    // Generate unified build guide (assembly + continuity + 3D tabs)
+    // Generate unified build guide (assembly + continuity + 3D tabs). `false`:
+    // this path always describes a single, already-complete physical piece —
+    // never the two-halves-to-glue case, which calls `assembly::write` itself.
     let guide_path = out_dir.join(format!("{}_guide.html", stem));
-    assembly::write(pcb, pcb_input, config, stem, &guide_path)?;
+    assembly::write(pcb, pcb_input, config, stem, &guide_path, false)?;
     written.push(guide_path);
 
     Ok(written)

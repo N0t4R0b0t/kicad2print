@@ -102,7 +102,45 @@ impl Ctx {
 // Main entry point
 // ---------------------------------------------------------------------------
 
+/// Which physical piece to generate.
+///
+/// `Top`/`Bottom` exist so a board can be printed as two thin, glueable
+/// halves instead of one full-thickness slab. The point is print quality:
+/// a monolithic board can only sit on the bed in one orientation, so
+/// whichever copper layer faces down is formed by the worst layers any FDM
+/// print has — the first few, still fighting first-layer squish — while the
+/// other layer benefits from full cooling on top. Splitting the board lets
+/// *both* layers print face-up, as the last layers of their own piece, then
+/// join at a flat glued seam that carries no copper detail of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardHalf {
+    /// The whole board, full thickness, both copper layers — today's default.
+    Full,
+    /// Just the F.Cu side, at half the configured substrate thickness. Its
+    /// far face is flat and featureless — the face that gets glued.
+    Top,
+    /// Just the B.Cu side, at half the configured substrate thickness. Its
+    /// far face is flat and featureless — the face that gets glued.
+    Bottom,
+}
+
+/// Generates the full-thickness board with both copper layers — the
+/// original, single-piece model. A thin wrapper over [`generate_model_half`]
+/// so every existing caller keeps working unchanged.
 pub fn generate_model(pcb: &PcbData, config: &Config) -> Result<Mesh3D> {
+    generate_model_half(pcb, config, BoardHalf::Full)
+}
+
+/// Generates one physical piece of the board — see [`BoardHalf`].
+///
+/// Through-holes (pad drills, vias, cone barrels) always run the full
+/// thickness of whichever piece is being built: a `Top`/`Bottom` half is
+/// exactly half as thick, so its own through-holes are exactly half as deep,
+/// and two glued halves reconstruct the original full-depth bore — including
+/// a cone barrel's throat, which lands squarely on the glue seam by
+/// construction (see the comment at `desired_depth` in `plan_bores`, which
+/// this relies on without needing to know the piece is being split).
+pub fn generate_model_half(pcb: &PcbData, config: &Config, half: BoardHalf) -> Result<Mesh3D> {
     let mut mesh = Mesh3D::default();
 
     let outline = pcb
@@ -141,7 +179,15 @@ pub fn generate_model(pcb: &PcbData, config: &Config) -> Result<Mesh3D> {
     };
 
     let board_mp = MultiPolygon::new(vec![outline_to_geo(outline)]);
-    let thickness = config.substrate_thickness_mm as f32;
+    // A Top/Bottom piece is half the configured thickness — its far face is
+    // the glue seam, not a real face of the finished board. Cone geometry is
+    // unaffected: `plan_bores` reads `config.substrate_thickness_mm` (the
+    // *full* board thickness) directly, not this local, so a cone's reach is
+    // planned against the seam regardless of which piece is being built.
+    let thickness = match half {
+        BoardHalf::Full => config.substrate_thickness_mm,
+        BoardHalf::Top | BoardHalf::Bottom => config.substrate_thickness_mm / 2.0,
+    } as f32;
     let chan_depth = config.channel_depth_mm as f32;
     let chan_w = config.channel_width_mm;
     let hole_r = config.pad_hole_diameter_mm / 2.0;
@@ -280,8 +326,21 @@ pub fn generate_model(pcb: &PcbData, config: &Config) -> Result<Mesh3D> {
             })
             .collect::<Vec<_>>()
     };
-    let fcu_levels = build_levels(&pcb.traces_fcu, &|p: &Pad| p.on_fcu, "F.Cu network");
-    let bcu_levels = build_levels(&pcb.traces_bcu, &|p: &Pad| p.on_bcu, "B.Cu network");
+    // A glue-seam face carries no channel, land, or cone content at all — not
+    // "whatever happened to be in `pcb.traces_*`", which a Bottom half's F.Cu
+    // side would still have if the caller passed unstripped board data. The
+    // seam's flatness has to come from `half` alone, since `generate_model_half`
+    // makes no assumption about what the caller stripped beforehand.
+    let fcu_levels = if matches!(half, BoardHalf::Full | BoardHalf::Top) {
+        build_levels(&pcb.traces_fcu, &|p: &Pad| p.on_fcu, "F.Cu network")
+    } else {
+        vec![MultiPolygon::new(vec![]); bands]
+    };
+    let bcu_levels = if matches!(half, BoardHalf::Full | BoardHalf::Bottom) {
+        build_levels(&pcb.traces_bcu, &|p: &Pad| p.on_bcu, "B.Cu network")
+    } else {
+        vec![MultiPolygon::new(vec![]); bands]
+    };
 
     // Pad holes: each pad uses its own drill size from KiCad.
     // hole_r serves as a minimum (in case a pad has a tiny or missing drill value).
@@ -363,7 +422,19 @@ pub fn generate_model(pcb: &PcbData, config: &Config) -> Result<Mesh3D> {
     add_flat(&mut mesh, &top_face, &ctx, thickness, true);
 
     // ── Bottom face (z = 0, normal −Z) ─────────────────────────────────────
-    let has_bottom_recess = !pcb.traces_bcu.is_empty() || config.via_style == ViaStyle::Cone;
+    // `Full`'s check is the pre-existing heuristic (kept as-is, quirks and
+    // all, so combined-board output is unchanged): skip the recess only when
+    // there is truly nothing to carve. A Top half's far face is *always* the
+    // flat glue seam; a Bottom half's outer face is *always* carved, even if
+    // it happens to have zero B.Cu traces, because `bcu_levels` may still
+    // carry lands or a cone footprint that a trace-only check would miss —
+    // and carving an empty network is a proven no-op, so forcing it on is
+    // never wrong, only occasionally redundant.
+    let has_bottom_recess = match half {
+        BoardHalf::Full => !pcb.traces_bcu.is_empty() || config.via_style == ViaStyle::Cone,
+        BoardHalf::Top => false,
+        BoardHalf::Bottom => true,
+    };
     let bot_face = if !has_bottom_recess {
         solid_substrate.clone()
     } else {
@@ -3246,4 +3317,87 @@ mod tests {
             "band count must stay bounded — each band is a boolean op"
         );
     }
+
+    /// A half-thickness piece must be exactly half of the configured
+    /// substrate thickness, not the full thing with one layer blanked out —
+    /// the bug this whole feature exists to fix.
+    #[test]
+    fn a_half_piece_is_exactly_half_the_configured_thickness() {
+        let pcb = test_board();
+        let config = cfg(ChannelProfile::Rect);
+        for half in [BoardHalf::Top, BoardHalf::Bottom] {
+            let mesh = generate_model_half(&pcb, &config, half).expect("half builds");
+            let max_z = mesh
+                .triangles
+                .iter()
+                .flat_map(|t| t.vertices.iter().map(|v| v[2]))
+                .fold(f32::MIN, f32::max);
+            let expected = (config.substrate_thickness_mm / 2.0) as f32;
+            assert!(
+                (max_z - expected).abs() < 1e-3,
+                "{half:?}: max z = {max_z}, expected {expected} (half of {})",
+                config.substrate_thickness_mm
+            );
+        }
+    }
+
+    /// Each half must itself be a closed, watertight solid — it is printed
+    /// and handled on its own before gluing, so it has to be sound alone.
+    #[test]
+    fn each_half_is_independently_watertight() {
+        let pcb = test_board();
+        for profile in [ChannelProfile::Rect, ChannelProfile::Trapezoid, ChannelProfile::Vee] {
+            for via_style in [ViaStyle::Straight, ViaStyle::Cone] {
+                let config = Config { via_style, ..cfg(profile) };
+                for half in [BoardHalf::Top, BoardHalf::Bottom] {
+                    let mesh = generate_model_half(&pcb, &config, half).expect("half builds");
+                    let report = validate_mesh(&mesh);
+                    assert!(
+                        report.is_watertight(),
+                        "{profile}/{via_style}/{half:?}: not watertight — {}\n{}",
+                        report.summary(),
+                        report.problems().unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Splitting the board and gluing the halves back together must move
+    /// exactly zero material relative to the combined model: nothing extra
+    /// gets carved into the glue seam, and nothing that should be carved
+    /// gets left solid. The glue plane itself is 2D, so it contributes no
+    /// volume of its own — meaning `top.volume + bottom.volume` has to equal
+    /// `combined.volume` almost exactly, not approximately. This is a
+    /// stronger check than inspecting individual triangles at the seam
+    /// (tried first; it over-fired on the board's own perimeter wall, which
+    /// legitimately reaches the seam without being a "feature" of it), and
+    /// it catches the actual bug this feature existed to fix: the seam face
+    /// silently picking up a cone crater or channel it should never have had.
+    ///
+    /// Genus has to match too, independently of volume: every through-hole
+    /// piercing the combined board must still pierce *both* halves as a real
+    /// tunnel, not close up into a blind pocket at the seam.
+    #[test]
+    fn splitting_and_gluing_conserves_volume_and_tunnel_count() {
+        let pcb = test_board();
+        let config = Config { via_style: ViaStyle::Cone, ..cfg(ChannelProfile::Vee) };
+
+        let combined = validate_mesh(&generate_model_half(&pcb, &config, BoardHalf::Full).expect("full builds"));
+        let top = validate_mesh(&generate_model_half(&pcb, &config, BoardHalf::Top).expect("top builds"));
+        let bottom = validate_mesh(&generate_model_half(&pcb, &config, BoardHalf::Bottom).expect("bottom builds"));
+
+        assert_eq!(top.genus, combined.genus, "top half has a different tunnel count than the combined board");
+        assert_eq!(bottom.genus, combined.genus, "bottom half has a different tunnel count than the combined board");
+
+        let sum = top.volume_mm3 + bottom.volume_mm3;
+        let diff = (combined.volume_mm3 - sum).abs();
+        assert!(
+            diff < 0.01,
+            "top ({:.4}) + bottom ({:.4}) = {:.4}mm\u{b3}, but combined is {:.4}mm\u{b3} \
+             (diff {:.4}) — material is being added to or removed from the glue seam",
+            top.volume_mm3, bottom.volume_mm3, sum, combined.volume_mm3, diff
+        );
+    }
+
 }

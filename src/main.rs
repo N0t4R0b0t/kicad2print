@@ -33,10 +33,17 @@
 //!
 //! # Output
 //!
-//! Generated files appear in the `--output-dir` (default: `./output/`):
-//! - `boardname_combined.stl` - Complete model with all features
-//! - `boardname_top.stl` - Top layer only (for reference)
-//! - `boardname_bottom.stl` - Bottom layer only (for reference)
+//! Generated files appear in the `--output-dir` (default: `./output/`). By
+//! default the board is split into two half-thickness, glueable pieces —
+//! each prints right-side-up with its own copper features facing up, rather
+//! than one of them being the worst-quality first layers of a single thicker
+//! print:
+//! - `boardname_top.stl` - F.Cu half (half the configured substrate thickness)
+//! - `boardname_bottom.stl` - B.Cu half (half the configured substrate thickness)
+//! - `boardname_preview.html` / `boardname_guide.html` - describe the glued, assembled board
+//!
+//! Pass `--side top` or `--side bottom` to generate only that one piece, with
+//! no preview, guide, or stencil alongside it.
 //!
 //! The model can be imported into any 3D slicer (Prusaslicer, Bambu Studio, etc.)
 //! and printed on a standard FDM 3D printer.
@@ -185,8 +192,12 @@ struct Args {
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
 
-    /// Generate only one side: 'top' or 'bottom' (omit for combined model)
-    /// When set, output files are suffixed with _top or _bottom
+    /// Generate ONLY one physical piece: 'top' or 'bottom', at half the
+    /// configured substrate thickness, and nothing else — no preview, no
+    /// guide, no stencil. Omit to generate both halves (the default): each
+    /// prints right-side-up with its own copper features facing up, for
+    /// sharper detail than either side of a monolithic board can get, and
+    /// glues to the other half to reconstruct the full thickness.
     #[arg(long, value_name = "SIDE")]
     side: Option<String>,
 
@@ -440,104 +451,128 @@ fn cli_main() -> Result<()> {
         println!("\n🔧 Generating 3D geometry...");
     }
 
-    // If a specific side was requested, generate a modified PcbData with the
-    // opposite-layer traces removed so the model contains only the requested side.
-    let (geometry_pcb, stem_suffix) = if let Some(side_raw) = args.side.as_deref() {
-        match side_raw.to_lowercase().as_str() {
-            "top" => {
-                if args.verbose {
-                    println!("   Generating top side only...");
-                }
-                let pcb::PcbData { outline, traces_fcu, traces_bcu: _traces_bcu, arc_traces, vias, pads, footprints, cutouts } = _pcb_data;
-                (
-                    pcb::PcbData {
-                        outline,
-                        traces_fcu,
-                        traces_bcu: Vec::new(),
-                        arc_traces,
-                        vias,
-                        pads,
-                        footprints,
-                        cutouts,
-                    },
-                    "_top",
-                )
-            }
-            "bottom" => {
-                if args.verbose {
-                    println!("   Generating bottom side only...");
-                }
-                let pcb::PcbData { outline, traces_fcu: _traces_fcu, traces_bcu, arc_traces, vias, pads, footprints, cutouts } = _pcb_data;
-                (
-                    pcb::PcbData {
-                        outline,
-                        traces_fcu: Vec::new(),
-                        traces_bcu,
-                        arc_traces,
-                        vias,
-                        pads,
-                        footprints,
-                        cutouts,
-                    },
-                    "_bottom",
-                )
-            }
+    let geometry_pcb = &_pcb_data;
+    let stem_base = args
+        .input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("board")
+        .to_string();
+    let out_dir = std::path::Path::new(&config.output_dir);
+
+    // An explicit --side means exactly one thing: the caller wants that one
+    // physical piece, half the configured thickness so it glues to its
+    // opposite half, and nothing else — no preview, no guide, no stencil.
+    // Anyone who wants those already knows to omit --side and get everything.
+    if let Some(side_raw) = args.side.as_deref() {
+        let half = match side_raw.to_lowercase().as_str() {
+            "top" => geometry::BoardHalf::Top,
+            "bottom" => geometry::BoardHalf::Bottom,
             other => {
                 return Err(anyhow::anyhow!(
-                    "Invalid side: '{}'. Use 'top' or 'bottom', or omit for combined model.",
+                    "Invalid side: '{}'. Use 'top' or 'bottom', or omit to generate both halves.",
                     other
                 ));
             }
+        };
+        let label = if half == geometry::BoardHalf::Top { "top" } else { "bottom" };
+        if args.verbose {
+            println!("   Generating {label} half only (half thickness, for gluing)...");
         }
-    } else {
-        (_pcb_data, "")
-    };
 
-    let mesh = geometry::generate_model(&geometry_pcb, &config)
-        .context("Failed to generate 3D geometry")?;
+        let mesh = geometry::generate_model_half(geometry_pcb, &config, half)
+            .context("Failed to generate 3D geometry")?;
+        if args.verbose {
+            println!("   Generated {} triangles", mesh.triangle_count());
+        }
+        check_mesh(&mesh, "substrate", args.verbose);
 
-    if args.verbose {
-        println!("   Generated {} triangles", mesh.triangle_count());
+        let stem = format!("{stem_base}_{label}");
+        let written = export::export_mesh_only(&mesh, &stem, &config)
+            .context("Failed to export 3D model")?;
+
+        println!("\n✅ Done! Generated:");
+        for f in &written {
+            println!("  📦 {}", f.display());
+        }
+        if args.view {
+            if let Some(first) = written.first() {
+                open_viewer(first);
+            }
+        }
+        return Ok(());
     }
 
-    // Step 6b: Check the mesh is actually a closed solid before writing it.
-    // A gap here is invisible in the preview but decides what the slicer does:
-    // an open surface is what turns a through-hole into a corked one, or the
-    // whole board into a flat plaque. Cheaper to catch now than after a print.
-    check_mesh(&mesh, "substrate", args.verbose);
+    // No --side: the default is now both halves, each glueable, each printed
+    // right-side-up with its own copper features facing away from the bed.
+    // The single full-thickness model this used to be is still generated —
+    // just for the preview and guide, which describe the assembled result —
+    // but it is no longer written out as something to print.
+    if args.verbose {
+        println!("   Generating top half (F.Cu, half thickness)...");
+    }
+    let top_mesh = geometry::generate_model_half(geometry_pcb, &config, geometry::BoardHalf::Top)
+        .context("Failed to generate top half geometry")?;
+    check_mesh(&top_mesh, "top half", args.verbose);
+
+    if args.verbose {
+        println!("   Generating bottom half (B.Cu, half thickness)...");
+    }
+    let bottom_mesh = geometry::generate_model_half(geometry_pcb, &config, geometry::BoardHalf::Bottom)
+        .context("Failed to generate bottom half geometry")?;
+    check_mesh(&bottom_mesh, "bottom half", args.verbose);
+
+    if args.verbose {
+        println!("   Generating assembled preview (full thickness, both layers)...");
+    }
+    let combined_mesh = geometry::generate_model(geometry_pcb, &config)
+        .context("Failed to generate assembled preview geometry")?;
+    check_mesh(&combined_mesh, "assembled preview", args.verbose);
 
     // Step 7: Export to files
     if args.verbose {
         println!("\n💾 Exporting to {} format...", config.output_format);
     }
 
-    let stem = format!(
-        "{}{}",
-        args.input
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("board"),
-        stem_suffix
+    let mut written = Vec::new();
+    written.extend(
+        export::export_mesh_only(&top_mesh, &format!("{stem_base}_top"), &config)
+            .context("Failed to export top half")?,
+    );
+    written.extend(
+        export::export_mesh_only(&bottom_mesh, &format!("{stem_base}_bottom"), &config)
+            .context("Failed to export bottom half")?,
     );
 
-    let mut written = export::export(&mesh, &geometry_pcb, &args.input, &stem, &config)
-        .context("Failed to export 3D model")?;
+    // One shared preview + guide at the base stem, describing the board as a
+    // whole rather than duplicating them per half.
+    let html_path = out_dir.join(format!("{stem_base}_preview.html"));
+    export::html::write(&combined_mesh, &stem_base, &html_path)
+        .context("Failed to write preview")?;
+    written.push(html_path);
+
+    let guide_path = out_dir.join(format!("{stem_base}_guide.html"));
+    export::assembly::write(geometry_pcb, &args.input, &config, &stem_base, &guide_path, true)
+        .context("Failed to write build guide")?;
+    written.push(guide_path);
 
     // Step 7b: Optionally generate the snap-on paint stencil(s) + plating bus.
+    // Stencils mask one copper layer at a time and don't care how the
+    // substrate itself is split, so this is unaffected by the half/combined
+    // question above.
     if config.generate_stencil {
         if args.verbose {
             println!("\n🩹 Generating snap-on paint stencil(s)...");
         }
-        let out_dir = std::path::Path::new(&config.output_dir);
         for (layer, suffix) in [
             (pcb::CopperLayer::FCu, "_stencil_top"),
             (pcb::CopperLayer::BCu, "_stencil_bottom"),
         ] {
-            if let Some(smesh) = geometry::generate_stencil(&geometry_pcb, &config, layer)
+            if let Some(smesh) = geometry::generate_stencil(geometry_pcb, &config, layer)
                 .context("Failed to generate stencil geometry")?
             {
                 check_mesh(&smesh, &format!("stencil{}", suffix), args.verbose);
-                let path = out_dir.join(format!("{}{}.stl", stem, suffix));
+                let path = out_dir.join(format!("{stem_base}{suffix}.stl"));
                 export::stl::write(&smesh, &path).context("Failed to write stencil STL")?;
                 if args.verbose {
                     println!(
@@ -552,10 +587,10 @@ fn cli_main() -> Result<()> {
 
         // Ring mount: also emit the single reusable L-section clamp ring.
         if config.stencil_mount == StencilMount::Ring {
-            let ring = geometry::generate_clamp_ring(&geometry_pcb, &config)
+            let ring = geometry::generate_clamp_ring(geometry_pcb, &config)
                 .context("Failed to generate clamp ring geometry")?;
             check_mesh(&ring, "clamp ring", args.verbose);
-            let path = out_dir.join(format!("{}_stencil_ring.stl", stem));
+            let path = out_dir.join(format!("{stem_base}_stencil_ring.stl"));
             export::stl::write(&ring, &path).context("Failed to write clamp ring STL")?;
             if args.verbose {
                 println!("   {} ({} triangles)", path.display(), ring.triangle_count());
@@ -573,6 +608,10 @@ fn cli_main() -> Result<()> {
             "  ⭕ Stencil clamp ring (reusable, snaps to PCB)"
         } else if name.contains("_stencil_") {
             "  🩹 Paint stencil (print contact-face down)"
+        } else if name.ends_with("_top.stl") || name.ends_with("_top.3mf") {
+            "  📦 Top half (glue to bottom half — half thickness)"
+        } else if name.ends_with("_bottom.stl") || name.ends_with("_bottom.3mf") {
+            "  📦 Bottom half (glue to top half — half thickness)"
         } else if f.extension().map(|e| e == "html").unwrap_or(false) {
             "  🌐 Preview (interactive)"
         } else {
