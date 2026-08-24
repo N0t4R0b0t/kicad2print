@@ -43,7 +43,8 @@
 //! - `boardname_preview.html` / `boardname_guide.html` - describe the glued, assembled board
 //!
 //! Pass `--side top` or `--side bottom` to generate only that one piece, with
-//! no preview, guide, or stencil alongside it.
+//! no preview, guide, or stencil alongside it. Pass `--side full` for the
+//! traditional single-piece, full-thickness board instead of a glued pair.
 //!
 //! The model can be imported into any 3D slicer (Prusaslicer, Bambu Studio, etc.)
 //! and printed on a standard FDM 3D printer.
@@ -192,12 +193,16 @@ struct Args {
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
 
-    /// Generate ONLY one physical piece: 'top' or 'bottom', at half the
-    /// configured substrate thickness, and nothing else — no preview, no
-    /// guide, no stencil. Omit to generate both halves (the default): each
-    /// prints right-side-up with its own copper features facing up, for
-    /// sharper detail than either side of a monolithic board can get, and
-    /// glues to the other half to reconstruct the full thickness.
+    /// Generate ONLY one physical piece, and nothing else — no preview, no
+    /// guide, no stencil:
+    ///   'top' / 'bottom' — half the configured substrate thickness, meant
+    ///                       to glue to its opposite half.
+    ///   'full'           — the traditional single-piece, full-thickness
+    ///                       board (no gluing required).
+    /// Omit to generate both halves (the default): each prints right-side-up
+    /// with its own copper features facing up, for sharper detail than
+    /// either side of a monolithic board can get, and glues to the other
+    /// half to reconstruct the full thickness.
     #[arg(long, value_name = "SIDE")]
     side: Option<String>,
 
@@ -461,23 +466,33 @@ fn cli_main() -> Result<()> {
     let out_dir = std::path::Path::new(&config.output_dir);
 
     // An explicit --side means exactly one thing: the caller wants that one
-    // physical piece, half the configured thickness so it glues to its
-    // opposite half, and nothing else — no preview, no guide, no stencil.
+    // physical piece and nothing else — no preview, no guide, no stencil.
     // Anyone who wants those already knows to omit --side and get everything.
+    //
+    // 'full' exists because splitting became the *default*, not because it
+    // replaced the single-piece model — that model is still exactly what it
+    // always was, just no longer written out unasked. Without this there was
+    // no way left to get a traditional one-piece board at all: default wrote
+    // two halves, and --side top/--side bottom only ever wrote a half too.
     if let Some(side_raw) = args.side.as_deref() {
-        let half = match side_raw.to_lowercase().as_str() {
-            "top" => geometry::BoardHalf::Top,
-            "bottom" => geometry::BoardHalf::Bottom,
+        let (half, label, suffix) = match side_raw.to_lowercase().as_str() {
+            "top" => (geometry::BoardHalf::Top, "top", "_top"),
+            "bottom" => (geometry::BoardHalf::Bottom, "bottom", "_bottom"),
+            "full" | "combined" => (geometry::BoardHalf::Full, "full", ""),
             other => {
                 return Err(anyhow::anyhow!(
-                    "Invalid side: '{}'. Use 'top' or 'bottom', or omit to generate both halves.",
+                    "Invalid side: '{}'. Use 'top', 'bottom', or 'full', or omit to generate                      both halves.",
                     other
                 ));
             }
         };
-        let label = if half == geometry::BoardHalf::Top { "top" } else { "bottom" };
         if args.verbose {
-            println!("   Generating {label} half only (half thickness, for gluing)...");
+            let extent = if half == geometry::BoardHalf::Full {
+                "full thickness, single piece".to_string()
+            } else {
+                "half thickness, for gluing".to_string()
+            };
+            println!("   Generating {label} only ({extent})...");
         }
 
         let mesh = geometry::generate_model_half(geometry_pcb, &config, half)
@@ -487,7 +502,7 @@ fn cli_main() -> Result<()> {
         }
         check_mesh(&mesh, "substrate", args.verbose);
 
-        let stem = format!("{stem_base}_{label}");
+        let stem = format!("{stem_base}{suffix}");
         let written = export::export_mesh_only(&mesh, &stem, &config)
             .context("Failed to export 3D model")?;
 

@@ -111,7 +111,9 @@ Each run produces the following in `--output-dir` (default `./output/`):
 | `boardname_guide.html` | Unified build guide — tabbed view with **assembly steps** (including gluing the two halves), **continuity test**, and an interactive **3D preview**, tailored to the selected mode |
 
 Pass `--side top` or `--side bottom` to generate only that one piece — just
-the STL/3MF, at half thickness, with no preview, guide, or stencil.
+the STL/3MF, at half thickness, with no preview, guide, or stencil. Pass
+`--side full` for the traditional single-piece, full-thickness board instead
+of a glued pair — same "just the STL/3MF" contract, no gluing required.
 
 Open the guide in any browser — no server needed.
 
