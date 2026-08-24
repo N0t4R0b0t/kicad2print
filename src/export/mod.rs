@@ -55,11 +55,9 @@ pub fn export(mesh: &Mesh3D, pcb: &PcbData, pcb_input: &Path, stem: &str, config
     html::write(mesh, stem, &html_path)?;
     written.push(html_path);
 
-    // Generate unified build guide (assembly + continuity + 3D tabs). `false`:
-    // this path always describes a single, already-complete physical piece —
-    // never the two-halves-to-glue case, which calls `assembly::write` itself.
+    // Generate unified build guide (assembly + continuity + 3D tabs).
     let guide_path = out_dir.join(format!("{}_guide.html", stem));
-    assembly::write(pcb, pcb_input, config, stem, &guide_path, false)?;
+    assembly::write(pcb, pcb_input, config, stem, &guide_path)?;
     written.push(guide_path);
 
     Ok(written)

@@ -33,18 +33,19 @@
 //!
 //! # Output
 //!
-//! Generated files appear in the `--output-dir` (default: `./output/`). By
-//! default the board is split into two half-thickness, glueable pieces —
-//! each prints right-side-up with its own copper features facing up, rather
-//! than one of them being the worst-quality first layers of a single thicker
-//! print:
-//! - `boardname_top.stl` - F.Cu half (half the configured substrate thickness)
-//! - `boardname_bottom.stl` - B.Cu half (half the configured substrate thickness)
-//! - `boardname_preview.html` / `boardname_guide.html` - describe the glued, assembled board
+//! Generated files appear in the `--output-dir` (default: `./output/`):
+//! - `boardname.stl` - Full-thickness board, both copper layers
+//! - `boardname.3mf` - Same, in 3MF (when format = `3mf` or `both`)
+//! - `boardname_guide.html` - Unified build guide (assembly + continuity + 3D preview)
+//! - `boardname_preview.html` - Standalone interactive 3D preview
 //!
-//! Pass `--side top` or `--side bottom` to generate only that one piece, with
-//! no preview, guide, or stencil alongside it. Pass `--side full` for the
-//! traditional single-piece, full-thickness board instead of a glued pair.
+//! Pass `--side top` or `--side bottom` to print the board as two
+//! half-thickness pieces instead — each glues to its opposite half to
+//! reconstruct the full thickness, and each prints right-side-up with its
+//! own copper features facing up rather than one layer being formed by a
+//! print's worst (first) layers. Either flag writes only that one piece —
+//! no preview, guide, or stencil. `--side full` gives the same "just the
+//! model" behaviour for the ordinary full-thickness board.
 //!
 //! The model can be imported into any 3D slicer (Prusaslicer, Bambu Studio, etc.)
 //! and printed on a standard FDM 3D printer.
@@ -196,13 +197,15 @@ struct Args {
     /// Generate ONLY one physical piece, and nothing else — no preview, no
     /// guide, no stencil:
     ///   'top' / 'bottom' — half the configured substrate thickness, meant
-    ///                       to glue to its opposite half.
-    ///   'full'           — the traditional single-piece, full-thickness
-    ///                       board (no gluing required).
-    /// Omit to generate both halves (the default): each prints right-side-up
-    /// with its own copper features facing up, for sharper detail than
-    /// either side of a monolithic board can get, and glues to the other
-    /// half to reconstruct the full thickness.
+    ///                       to glue to its opposite half. Each prints
+    ///                       right-side-up with its own copper features
+    ///                       facing up, for sharper detail than either side
+    ///                       of a monolithic board can get.
+    ///   'full'           — the ordinary full-thickness board (same
+    ///                       geometry as the default), just without the
+    ///                       preview/guide/stencil alongside it.
+    /// Omit for the default: the full-thickness board, both copper layers,
+    /// plus preview, guide, and (if configured) stencil.
     #[arg(long, value_name = "SIDE")]
     side: Option<String>,
 
@@ -481,7 +484,8 @@ fn cli_main() -> Result<()> {
             "full" | "combined" => (geometry::BoardHalf::Full, "full", ""),
             other => {
                 return Err(anyhow::anyhow!(
-                    "Invalid side: '{}'. Use 'top', 'bottom', or 'full', or omit to generate                      both halves.",
+                    "Invalid side: '{}'. Use 'top', 'bottom', or 'full', or omit for the \
+                     full-thickness board.",
                     other
                 ));
             }
@@ -518,58 +522,27 @@ fn cli_main() -> Result<()> {
         return Ok(());
     }
 
-    // No --side: the default is now both halves, each glueable, each printed
-    // right-side-up with its own copper features facing away from the bed.
-    // The single full-thickness model this used to be is still generated —
-    // just for the preview and guide, which describe the assembled result —
-    // but it is no longer written out as something to print.
+    // No --side: the default is the traditional single-piece, full-thickness
+    // board — the same thing this tool has always produced by default. Use
+    // --side top / --side bottom to get a half-thickness, glueable piece
+    // instead, or --side full for just the model file with no guide/preview.
     if args.verbose {
-        println!("   Generating top half (F.Cu, half thickness)...");
+        println!("   Generating full-thickness board (both copper layers)...");
     }
-    let top_mesh = geometry::generate_model_half(geometry_pcb, &config, geometry::BoardHalf::Top)
-        .context("Failed to generate top half geometry")?;
-    check_mesh(&top_mesh, "top half", args.verbose);
-
+    let mesh = geometry::generate_model(geometry_pcb, &config)
+        .context("Failed to generate 3D geometry")?;
     if args.verbose {
-        println!("   Generating bottom half (B.Cu, half thickness)...");
+        println!("   Generated {} triangles", mesh.triangle_count());
     }
-    let bottom_mesh = geometry::generate_model_half(geometry_pcb, &config, geometry::BoardHalf::Bottom)
-        .context("Failed to generate bottom half geometry")?;
-    check_mesh(&bottom_mesh, "bottom half", args.verbose);
-
-    if args.verbose {
-        println!("   Generating assembled preview (full thickness, both layers)...");
-    }
-    let combined_mesh = geometry::generate_model(geometry_pcb, &config)
-        .context("Failed to generate assembled preview geometry")?;
-    check_mesh(&combined_mesh, "assembled preview", args.verbose);
+    check_mesh(&mesh, "substrate", args.verbose);
 
     // Step 7: Export to files
     if args.verbose {
         println!("\n💾 Exporting to {} format...", config.output_format);
     }
 
-    let mut written = Vec::new();
-    written.extend(
-        export::export_mesh_only(&top_mesh, &format!("{stem_base}_top"), &config)
-            .context("Failed to export top half")?,
-    );
-    written.extend(
-        export::export_mesh_only(&bottom_mesh, &format!("{stem_base}_bottom"), &config)
-            .context("Failed to export bottom half")?,
-    );
-
-    // One shared preview + guide at the base stem, describing the board as a
-    // whole rather than duplicating them per half.
-    let html_path = out_dir.join(format!("{stem_base}_preview.html"));
-    export::html::write(&combined_mesh, &stem_base, &html_path)
-        .context("Failed to write preview")?;
-    written.push(html_path);
-
-    let guide_path = out_dir.join(format!("{stem_base}_guide.html"));
-    export::assembly::write(geometry_pcb, &args.input, &config, &stem_base, &guide_path, true)
-        .context("Failed to write build guide")?;
-    written.push(guide_path);
+    let mut written = export::export(&mesh, geometry_pcb, &args.input, &stem_base, &config)
+        .context("Failed to export 3D model")?;
 
     // Step 7b: Optionally generate the snap-on paint stencil(s) + plating bus.
     // Stencils mask one copper layer at a time and don't care how the
