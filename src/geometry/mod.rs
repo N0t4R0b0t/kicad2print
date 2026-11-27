@@ -440,10 +440,25 @@ pub fn generate_model_half(pcb: &PcbData, config: &Config, half: BoardHalf) -> R
     } else {
         safe_difference(solid_substrate.clone(), &bcu, "bottom face - B.Cu network")
     };
-    add_flat(&mut mesh, &bot_face, &ctx, 0.0, false);
 
-    // ── Side walls (z = 0 → thickness) ─────────────────────────────────────
-    add_outline_walls(&mut mesh, outline, &ctx, 0.0, thickness);
+    // Sacrificial bottom buffer: the board's lowest `buffer` mm, cloned
+    // straight down. Only the full board gets one: it is the one piece whose
+    // B.Cu face sits on the bed, where first-layer squish closes up groove
+    // openings. A half prints with its copper facing up, so its bed face is
+    // the featureless glue seam and a buffer there would only spoil the fit.
+    //
+    // Geometrically it is a straight extrusion of the z = 0 cross-section:
+    // every groove opening, through-hole and the outline simply continue down
+    // with vertical walls, so the squished first layers land in the buffer
+    // and the real groove opening is printed as an ordinary, clean layer.
+    // The mesh is built down to z = -buffer and shifted up at the end so the
+    // bed face is z = 0 as before.
+    let buffer = bottom_buffer_for(config, half, has_bottom_recess);
+    let z_bed = -buffer;
+    add_flat(&mut mesh, &bot_face, &ctx, z_bed, false);
+
+    // ── Side walls (z = bed → thickness) ───────────────────────────────────
+    add_outline_walls(&mut mesh, outline, &ctx, z_bed, thickness);
 
     // ── F.Cu channel floors + inner walls ──────────────────────────────────
     add_tapered_channel(&mut mesh, &fcu_levels, &ctx, thickness - chan_depth, thickness, true);
@@ -451,14 +466,34 @@ pub fn generate_model_half(pcb: &PcbData, config: &Config, half: BoardHalf) -> R
     // ── B.Cu channel floors + inner walls ──────────────────────────────────
     if has_bottom_recess {
         add_tapered_channel(&mut mesh, &bcu_levels, &ctx, chan_depth, 0.0, false);
+        // Buffer: continue the opening band's walls straight down to the bed.
+        // Same rings as the opening band's own walls (which end at z = 0), so
+        // the two meet vertex-for-vertex and the mesh stays closed.
+        if buffer > 0.0 {
+            for poly in bcu.iter() {
+                add_ring_walls(&mut mesh, poly.exterior().coords(), z_bed, 0.0, true, &ctx);
+                for interior in poly.interiors() {
+                    add_ring_walls(&mut mesh, interior.coords(), z_bed, 0.0, false, &ctx);
+                }
+            }
+        }
     }
 
     // ── Through-hole cylinder walls (pads + vias) ──────────────────────────
     // Walk the all_holes polygon rings directly — exact same vertices as the face holes.
     for poly in all_holes.iter() {
-        add_ring_walls(&mut mesh, poly.exterior().coords(), 0.0, thickness, false, &ctx);
+        add_ring_walls(&mut mesh, poly.exterior().coords(), z_bed, thickness, false, &ctx);
         for interior in poly.interiors() {
-            add_ring_walls(&mut mesh, interior.coords(), 0.0, thickness, true, &ctx);
+            add_ring_walls(&mut mesh, interior.coords(), z_bed, thickness, true, &ctx);
+        }
+    }
+
+    // Put the bed face back at z = 0.
+    if buffer > 0.0 {
+        for t in &mut mesh.triangles {
+            for v in &mut t.vertices {
+                v[2] += buffer;
+            }
         }
     }
 
@@ -470,6 +505,35 @@ pub fn generate_model_half(pcb: &PcbData, config: &Config, half: BoardHalf) -> R
     make_outward_consistent(&mut mesh);
 
     Ok(mesh)
+}
+
+/// The sacrificial bottom buffer actually applied to this piece, in mm —
+/// `config.bottom_buffer_mm` when it can do anything, otherwise 0 with a note
+/// saying why it was ignored.
+fn bottom_buffer_for(config: &Config, half: BoardHalf, has_bottom_recess: bool) -> f32 {
+    let requested = config.bottom_buffer_mm;
+    if requested <= 0.0 || !requested.is_finite() {
+        return 0.0;
+    }
+    if half != BoardHalf::Full {
+        eprintln!(
+            "ℹ️  bottom_buffer_mm ignored for the {half:?} half: halves print copper-side up, \
+             so their bed face is the glue seam."
+        );
+        return 0.0;
+    }
+    if !has_bottom_recess {
+        eprintln!(
+            "ℹ️  bottom_buffer_mm ignored: the bottom face has no B.Cu features to protect."
+        );
+        return 0.0;
+    }
+    eprintln!(
+        "ℹ️  Bottom buffer: {requested:.2}mm added under the board — B.Cu grooves and holes \
+         continue through it, total thickness {:.2}mm.",
+        config.substrate_thickness_mm + requested
+    );
+    requested as f32
 }
 
 // ---------------------------------------------------------------------------
@@ -3398,6 +3462,78 @@ mod tests {
              (diff {:.4}) — material is being added to or removed from the glue seam",
             top.volume_mm3, bottom.volume_mm3, sum, combined.volume_mm3, diff
         );
+    }
+
+    fn z_range(mesh: &Mesh3D) -> (f32, f32) {
+        mesh.triangles
+            .iter()
+            .flat_map(|t| t.vertices.iter().map(|v| v[2]))
+            .fold((f32::MAX, f32::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)))
+    }
+
+    /// The buffer must stay a closed solid on every groove profile and via
+    /// style, sit on the bed at z = 0, add exactly its height, and keep every
+    /// through-hole a real tunnel (same genus) rather than capping it.
+    #[test]
+    fn bottom_buffer_is_watertight_and_keeps_holes_open() {
+        let pcb = test_board();
+        for profile in [ChannelProfile::Rect, ChannelProfile::Trapezoid, ChannelProfile::Vee] {
+            for via_style in [ViaStyle::Straight, ViaStyle::Cone] {
+                let base = Config { via_style, ..cfg(profile) };
+                let plain = validate_mesh(&generate_model(&pcb, &base).expect("plain builds"));
+                let config = Config { bottom_buffer_mm: 0.3, ..base };
+                let mesh = generate_model(&pcb, &config).expect("buffered builds");
+                let report = validate_mesh(&mesh);
+                assert!(
+                    report.is_watertight(),
+                    "{profile}/{via_style}: buffered board not watertight — {}\n{}",
+                    report.summary(),
+                    report.problems().unwrap_or_default()
+                );
+                assert_eq!(report.genus, plain.genus, "{profile}/{via_style}: tunnel count changed");
+                let (lo, hi) = z_range(&mesh);
+                assert!(lo.abs() < 1e-4, "{profile}/{via_style}: bed face at z = {lo}, not 0");
+                assert!(
+                    (hi - 2.5).abs() < 1e-3,
+                    "{profile}/{via_style}: top at {hi}, expected 2.2 + 0.3"
+                );
+            }
+        }
+    }
+
+    /// The buffer is a straight extrusion of the bottom cross-section, so the
+    /// material it adds must scale exactly linearly with its height — and the
+    /// B.Cu grooves must stay open through it, so it adds strictly less than a
+    /// solid slab of the board outline would.
+    #[test]
+    fn bottom_buffer_is_a_straight_extrusion_of_the_bottom_face() {
+        let pcb = test_board();
+        let vol = |b: f64| {
+            let config = Config { bottom_buffer_mm: b, ..cfg(ChannelProfile::Trapezoid) };
+            validate_mesh(&generate_model(&pcb, &config).expect("builds")).volume_mm3
+        };
+        let (v0, v1, v2) = (vol(0.0), vol(0.2), vol(0.4));
+        let (d1, d2) = (v1 - v0, v2 - v1);
+        assert!(d1 > 0.0, "buffer added no material");
+        assert!((d1 - d2).abs() < 0.01, "not linear: +{d1:.4} then +{d2:.4}mm\u{b3}");
+        let outline_slab = 30.0 * 20.0 * 0.2; // test board is 30 × 20 mm
+        assert!(d1 < outline_slab - 0.01, "buffer filled the grooves: +{d1:.4}mm\u{b3}");
+    }
+
+    /// Zero (the default) must leave the model exactly as it was, and halves
+    /// must ignore the buffer — their bed face is the glue seam.
+    #[test]
+    fn bottom_buffer_off_by_default_and_ignored_by_halves() {
+        let pcb = test_board();
+        let base = cfg(ChannelProfile::Rect);
+        assert_eq!(base.bottom_buffer_mm, 0.0);
+        let buffered = Config { bottom_buffer_mm: 0.3, ..base.clone() };
+        for half in [BoardHalf::Top, BoardHalf::Bottom] {
+            let a = generate_model_half(&pcb, &base, half).expect("builds");
+            let b = generate_model_half(&pcb, &buffered, half).expect("builds");
+            assert_eq!(a.triangle_count(), b.triangle_count(), "{half:?} changed");
+            assert_eq!(z_range(&a), z_range(&b), "{half:?} changed height");
+        }
     }
 
 }

@@ -66,6 +66,13 @@ channel_floor_width_mm = 0.4
 # layer height.
 taper_slice_height_mm = 0.12
 
+# Sacrificial buffer under the full board, in mm. The board's bottom
+# cross-section is cloned straight down by this much, so the squished first
+# layers land in throwaway material and the B.Cu groove openings print as clean
+# layers (the grooves just end up this much deeper). Full board only; halves
+# print copper-side up. One or two layer heights is usually enough. 0 = off.
+bottom_buffer_mm = 0.0
+
 # ============================================================================
 # THROUGH-HOLE BARRELS
 # ============================================================================

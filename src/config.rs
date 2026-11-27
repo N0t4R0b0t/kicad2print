@@ -374,6 +374,22 @@ pub struct Config {
     #[serde(default = "default_taper_slice_height")]
     pub taper_slice_height_mm: f64,
 
+    /// Sacrificial buffer under the full-thickness board, in millimeters.
+    ///
+    /// The board's bottom cross-section is cloned straight down by this much:
+    /// B.Cu grooves, lands and through-holes continue through it with vertical
+    /// walls. The first layers of any FDM print are squished into the bed and
+    /// close up small openings; with a buffer, that squish happens in
+    /// throwaway material and the real groove openings print as clean layers.
+    /// Sand or face it off afterwards, or leave it — the grooves are simply
+    /// deeper by this amount.
+    ///
+    /// Only applies to the full board (`--side full` or the default) and only
+    /// when it has bottom features; halves print copper-side up. Default: 0
+    /// (off). A value of one or two layer heights is usually enough.
+    #[serde(default)]
+    pub bottom_buffer_mm: f64,
+
     /// Barrel shape for every through-hole — see `ViaStyle`.
     ///
     /// Default: "straight", so existing designs regenerate unchanged. Use
@@ -642,6 +658,7 @@ impl Default for Config {
             min_rim_mm: default_min_rim(),
             channel_floor_width_mm: default_channel_floor_width(),
             taper_slice_height_mm: default_taper_slice_height(),
+            bottom_buffer_mm: 0.0,
             eyelet_style: default_eyelet_style(),
             eyelet_diameter_mm: default_eyelet_diameter(),
             indent_depth_mm: default_indent_depth(),
@@ -777,6 +794,9 @@ impl Config {
         if let Some(v) = overrides.taper_slice_height_mm {
             self.taper_slice_height_mm = v;
         }
+        if let Some(v) = overrides.bottom_buffer_mm {
+            self.bottom_buffer_mm = v;
+        }
         if let Some(v) = overrides.cone_angle_deg {
             self.cone_angle_deg = v;
         }
@@ -847,6 +867,9 @@ impl Config {
         println!("Indent depth:        {:.2} mm", self.indent_depth_mm);
         println!("Pad hole diameter:   {:.2} mm", self.pad_hole_diameter_mm);
         println!("Substrate thickness: {:.2} mm", self.substrate_thickness_mm);
+        if self.bottom_buffer_mm > 0.0 {
+            println!("Bottom buffer:       {:.2} mm", self.bottom_buffer_mm);
+        }
         println!("Scale factor:        {}",
             if self.scale_factor > 0.0 { format!("{:.2}x (manual)", self.scale_factor) } else { "1.00x (true size)".to_string() }
         );
@@ -871,6 +894,7 @@ pub struct CliOverrides {
     pub channel_profile: Option<ChannelProfile>,
     pub channel_floor_width_mm: Option<f64>,
     pub taper_slice_height_mm: Option<f64>,
+    pub bottom_buffer_mm: Option<f64>,
     pub cone_angle_deg: Option<f64>,
     pub throat_height_mm: Option<f64>,
     pub min_rim_mm: Option<f64>,

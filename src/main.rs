@@ -142,6 +142,15 @@ struct Args {
     #[arg(long, value_name = "MM")]
     taper_slice_height: Option<f64>,
 
+    /// Sacrificial buffer under the full board (millimeters).
+    /// Clones the board's bottom cross-section straight down by this much, so
+    /// first-layer squish lands in throwaway material instead of closing up
+    /// the B.Cu groove openings. B.Cu grooves end up this much deeper.
+    /// Full board only (halves print copper-side up). One or two layer
+    /// heights is usually enough. Default: 0 (off).
+    #[arg(long, value_name = "MM")]
+    bottom_buffer: Option<f64>,
+
     /// Countersink wall angle in degrees from the board surface (--via-style cone).
     /// 45 is the standard countersink angle and the steepest overhang an FDM
     /// printer holds without support.
@@ -306,6 +315,7 @@ impl Args {
             channel_profile,
             channel_floor_width_mm: self.channel_floor_width,
             taper_slice_height_mm: self.taper_slice_height,
+            bottom_buffer_mm: self.bottom_buffer,
             cone_angle_deg: self.cone_angle,
             throat_height_mm: self.throat_height,
             min_rim_mm: self.min_rim,
