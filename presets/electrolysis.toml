@@ -61,10 +61,10 @@ channel_floor_width_mm = 0.4
 # A value that does not match means the bands land partway through layers, and
 # the slicer rounds them off — which is the detail you were trying to keep.
 #
-# 0.12 matches the "Super Quality ASA PCB" Cura profile (Creality "super"
-# quality is 0.12 mm layers). Change this if you print these at a different
-# layer height.
-taper_slice_height_mm = 0.12
+# 0.16 matches the "Fine ASA/PETG PCB" Cura profiles (0.16 mm layers, which
+# also makes the default 0.8 mm channel depth exactly 5 layers). Change this
+# if you print these at a different layer height.
+taper_slice_height_mm = 0.16
 
 # Sacrificial buffer under the full board, in mm. The board's bottom
 # cross-section is cloned straight down by this much, so the squished first

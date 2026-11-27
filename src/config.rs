@@ -983,7 +983,7 @@ mod tests {
         assert!(c.generate_stencil, "electrolysis needs the seeding stencil");
         // None of these were reachable through --mode before.
         assert_eq!(c.channel_profile, ChannelProfile::Trapezoid);
-        assert_eq!(c.taper_slice_height_mm, 0.12);
+        assert_eq!(c.taper_slice_height_mm, 0.16);
         assert_eq!(c.channel_floor_width_mm, 0.4);
     }
 
